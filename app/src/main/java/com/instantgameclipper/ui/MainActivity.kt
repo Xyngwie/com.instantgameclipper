@@ -19,14 +19,19 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -39,20 +44,27 @@ import com.instantgameclipper.service.ClipperForegroundService
 import com.instantgameclipper.service.ServiceState
 
 class MainActivity : ComponentActivity() {
+    private var resumeTick by mutableIntStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    SetupScreen()
+                    SetupScreen(resumeTick = resumeTick)
                 }
             }
         }
     }
+
+    override fun onResume() {
+        super.onResume()
+        resumeTick++
+    }
 }
 
 @Composable
-private fun SetupScreen() {
+private fun SetupScreen(resumeTick: Int) {
     val context = LocalContext.current
     val running by ServiceState.isRunning.collectAsState()
 
@@ -68,7 +80,6 @@ private fun SetupScreen() {
                 PackageManager.PERMISSION_GRANTED,
         )
     }
-    var projectionGranted by remember { mutableStateOf(false) }
 
     val notificationLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -93,30 +104,37 @@ private fun SetupScreen() {
     ) { result ->
         val data = result.data
         if (result.resultCode == Activity.RESULT_OK && data != null) {
-            projectionGranted = true
             ClipperForegroundService.start(context, result.resultCode, data)
-        } else {
-            projectionGranted = false
         }
     }
 
-    fun refresh() {
-        notificationGranted = NotificationManagerCompat.from(context).areNotificationsEnabled()
-        overlayGranted = Settings.canDrawOverlays(context)
-        recordGranted = ContextCompat.checkSelfPermission(
+    fun refresh(): Boolean {
+        val notif = NotificationManagerCompat.from(context).areNotificationsEnabled()
+        val overlay = Settings.canDrawOverlays(context)
+        val record = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.RECORD_AUDIO,
         ) == PackageManager.PERMISSION_GRANTED
+        notificationGranted = notif
+        overlayGranted = overlay
+        recordGranted = record
+        return notif && overlay
+    }
+
+    LaunchedEffect(resumeTick) {
+        refresh()
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .systemBarsPadding()
+            .verticalScroll(rememberScrollState())
             .padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Text("InstantGameClipper", style = MaterialTheme.typography.headlineSmall)
-        Text("権限を揃えてサービスを起動。CLIPボタンで直近30秒を保存")
+        Text("権限を揃えて「開始」を押すと画面収録の許可後に待機します。CLIPボタンで直近30秒を保存します。")
 
         PermissionRow("通知", notificationGranted, "許可する") {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -135,21 +153,16 @@ private fun SetupScreen() {
             )
         }
 
-        PermissionRow("内部音声 (RECORD_AUDIO)", recordGranted, "許可する") {
+        PermissionRow("内部音声 (RECORD_AUDIO / 任意)", recordGranted, "許可する") {
             recordLauncher.launch(Manifest.permission.RECORD_AUDIO)
-        }
-
-        PermissionRow("画面収録", projectionGranted || running, "許可する") {
-            val manager = context.getSystemService(MediaProjectionManager::class.java)
-            projectionLauncher.launch(manager.createScreenCaptureIntent())
         }
 
         val ready = notificationGranted && overlayGranted
         Text(
             when {
-                running -> "サービス: 稼働中"
-                ready -> "サービス: 停止中"
-                else -> "サービス: 先に通知とオーバーレイを許可"
+                running -> "サービス: 稼働中（直近40秒をバッファ中）"
+                ready -> "サービス: 開始できます（開始時に画面収録を許可）"
+                else -> "サービス: 先に通知とオーバーレイを許可してください"
             },
         )
 
@@ -159,12 +172,12 @@ private fun SetupScreen() {
         ) {
             Button(
                 onClick = {
-                    refresh()
-                    if (!ready) return@Button
+                    val isReadyNow = refresh()
+                    if (!isReadyNow) return@Button
                     val manager = context.getSystemService(MediaProjectionManager::class.java)
                     projectionLauncher.launch(manager.createScreenCaptureIntent())
                 },
-                enabled = !running,
+                enabled = !running && ready,
             ) { Text("開始") }
 
             OutlinedButton(

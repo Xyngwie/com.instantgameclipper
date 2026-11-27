@@ -25,6 +25,7 @@ class VideoEncoder(
             setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL_SEC)
             setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_FRAME_AFTER_US)
         }
 
         val thread = HandlerThread("video-encoder").also { it.start() }
@@ -91,5 +92,6 @@ class VideoEncoder(
         const val FRAME_RATE = 30
         const val I_FRAME_INTERVAL_SEC = 1
         const val DEFAULT_BIT_RATE = 8_000_000
+        private const val REPEAT_FRAME_AFTER_US = 100_000L
     }
 }

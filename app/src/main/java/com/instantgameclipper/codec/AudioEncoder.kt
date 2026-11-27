@@ -32,18 +32,44 @@ class AudioEncoder(
 
     fun encode(pcm: ByteArray, offset: Int, size: Int, ptsUs: Long, endOfStream: Boolean) {
         val encoder = codec ?: return
-        val inIndex = encoder.dequeueInputBuffer(10_000)
-        if (inIndex >= 0) {
-            val input = encoder.getInputBuffer(inIndex)
-            input?.clear()
-            if (size > 0 && input != null) {
-                val write = minOf(size, input.remaining())
-                input.put(pcm, offset, write)
+        if (endOfStream) {
+            val inIndex = encoder.dequeueInputBuffer(10_000)
+            if (inIndex >= 0) {
+                encoder.queueInputBuffer(inIndex, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
             }
-            val flags = if (endOfStream) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
-            encoder.queueInputBuffer(inIndex, 0, size.coerceAtLeast(0), ptsUs, flags)
+            drain(encoder)
+            return
         }
-        drain(encoder)
+
+        var pos = offset
+        var remaining = size
+        var chunkPtsUs = ptsUs
+        var retries = 0
+        val bytesPerUs = SAMPLE_RATE * CHANNEL_COUNT * 2 / 1_000_000.0
+
+        while (remaining > 0 && retries < MAX_INPUT_RETRIES) {
+            val inIndex = encoder.dequeueInputBuffer(10_000)
+            if (inIndex < 0) {
+                retries++
+                drain(encoder)
+                continue
+            }
+            retries = 0
+            val input = encoder.getInputBuffer(inIndex)
+            if (input == null) {
+                drain(encoder)
+                continue
+            }
+            input.clear()
+            val toWrite = minOf(remaining, input.remaining())
+            if (toWrite <= 0) break
+            input.put(pcm, pos, toWrite)
+            encoder.queueInputBuffer(inIndex, 0, toWrite, chunkPtsUs, 0)
+            pos += toWrite
+            remaining -= toWrite
+            chunkPtsUs += (toWrite / bytesPerUs).toLong()
+            drain(encoder)
+        }
     }
 
     fun stop() {
@@ -92,5 +118,6 @@ class AudioEncoder(
         const val CHANNEL_COUNT = 2
         const val BIT_RATE = 128_000
         const val MAX_INPUT_SIZE = 4096 * 4
+        private const val MAX_INPUT_RETRIES = 20
     }
 }

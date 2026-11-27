@@ -1,49 +1,63 @@
 package com.instantgameclipper.codec
 
 import java.util.ArrayDeque
+import kotlin.math.abs
 
 /**
  * Thread-safe 40-second RAM queue. No file I/O.
  *
- * Eviction drops oldest packets until:
- * - span is <= [capacityUs]
- * - the remaining head is a video keyframe (or the buffer is empty)
+ * Video and audio streams are kept in separate deques so differences in their
+ * clock domains can never cause premature eviction.
  */
 class MemoryRingBuffer(
     private val capacityUs: Long = DEFAULT_CAPACITY_US,
 ) {
     private val lock = Any()
-    private val frames = ArrayDeque<EncodedFrame>()
+    private val videoFrames = ArrayDeque<EncodedFrame>()
+    private val audioFrames = ArrayDeque<EncodedFrame>()
     private var bytes: Long = 0
 
     fun add(frame: EncodedFrame) {
         synchronized(lock) {
-            frames.addLast(frame)
-            bytes += frame.data.size
-            evictLocked()
+            if (frame.isConfig) return
+            when (frame.kind) {
+                EncodedFrame.Kind.VIDEO -> {
+                    videoFrames.addLast(frame)
+                    bytes += frame.data.size
+                    evictVideoLocked()
+                }
+                EncodedFrame.Kind.AUDIO -> {
+                    audioFrames.addLast(frame)
+                    bytes += frame.data.size
+                    evictAudioLocked()
+                }
+            }
         }
     }
 
     fun snapshot(): List<EncodedFrame> {
         synchronized(lock) {
-            return frames.toList()
+            val combined = ArrayList<EncodedFrame>(videoFrames.size + audioFrames.size)
+            combined.addAll(videoFrames)
+            combined.addAll(audioFrames)
+            return combined
         }
     }
 
-    /** Last [durationUs] ending at the newest frame, aligned to the preceding video keyframe. */
-    fun snapshotTrailing(durationUs: Long = DEFAULT_CLIP_US): List<EncodedFrame> {
+    /** Last [durationUs] ending at the newest video frame, aligned to the preceding video keyframe. */
+    fun snapshotTrailingClip(durationUs: Long = DEFAULT_CLIP_US): ClipSnapshot {
         synchronized(lock) {
-            if (frames.isEmpty()) return emptyList()
-            val endUs = frames.last().presentationTimeUs
-            val cutUs = endUs - durationUs
+            if (videoFrames.isEmpty()) {
+                return ClipSnapshot(emptyList(), emptyList(), 0L, 0L)
+            }
+
+            val videoList = videoFrames.toList()
+            val videoEndUs = videoList.last().presentationTimeUs
+            val cutUs = videoEndUs - durationUs
 
             var keyIndex = -1
-            frames.forEachIndexed { index, frame ->
-                if (frame.kind == EncodedFrame.Kind.VIDEO &&
-                    frame.isKeyframe &&
-                    !frame.isConfig &&
-                    frame.presentationTimeUs <= cutUs
-                ) {
+            videoList.forEachIndexed { index, frame ->
+                if (frame.isKeyframe && !frame.isConfig && frame.presentationTimeUs <= cutUs) {
                     keyIndex = index
                 }
             }
@@ -51,55 +65,104 @@ class MemoryRingBuffer(
             val startIndex = if (keyIndex >= 0) {
                 keyIndex
             } else {
-                frames.indexOfFirst {
-                    it.kind == EncodedFrame.Kind.VIDEO && it.isKeyframe && !it.isConfig
-                }.let { if (it >= 0) it else 0 }
+                videoList.indexOfFirst { it.isKeyframe && !it.isConfig }.let { if (it >= 0) it else 0 }
             }
 
-            return frames.drop(startIndex)
+            val clippedVideo = videoList.subList(startIndex, videoList.size)
+            val videoStartUs = clippedVideo.first().presentationTimeUs
+            val clipDurationUs = (videoEndUs - videoStartUs).coerceAtLeast(0L)
+
+            if (audioFrames.isEmpty()) {
+                return ClipSnapshot(clippedVideo, emptyList(), videoStartUs, 0L)
+            }
+
+            val audioList = audioFrames.toList()
+            val audioEndUs = audioList.last().presentationTimeUs
+            val sameClockDomain = abs(audioEndUs - videoEndUs) < CLOCK_MATCH_TOLERANCE_US
+
+            val (audioStartUs, clippedAudio) = if (sameClockDomain) {
+                val maxAudioUs = videoEndUs + AUDIO_TAIL_TOLERANCE_US
+                videoStartUs to audioList.filter {
+                    !it.isConfig && it.presentationTimeUs in videoStartUs..maxAudioUs
+                }
+            } else {
+                val fallbackStartUs = (audioEndUs - clipDurationUs).coerceAtLeast(0L)
+                fallbackStartUs to audioList.filter {
+                    !it.isConfig && it.presentationTimeUs >= fallbackStartUs
+                }
+            }
+
+            return ClipSnapshot(
+                videoFrames = clippedVideo,
+                audioFrames = clippedAudio,
+                videoBasePtsUs = videoStartUs,
+                audioBasePtsUs = audioStartUs,
+            )
         }
+    }
+
+    /** Legacy helper returning combined trailing frames. */
+    fun snapshotTrailing(durationUs: Long = DEFAULT_CLIP_US): List<EncodedFrame> {
+        val clip = snapshotTrailingClip(durationUs)
+        val combined = ArrayList<EncodedFrame>(clip.videoFrames.size + clip.audioFrames.size)
+        combined.addAll(clip.videoFrames)
+        combined.addAll(clip.audioFrames)
+        return combined
     }
 
     fun clear() {
         synchronized(lock) {
-            frames.clear()
+            videoFrames.clear()
+            audioFrames.clear()
             bytes = 0
         }
     }
 
     fun stats(): Stats {
         synchronized(lock) {
-            val start = frames.firstOrNull()?.presentationTimeUs ?: 0L
-            val end = frames.lastOrNull()?.presentationTimeUs ?: 0L
+            val start = videoFrames.firstOrNull()?.presentationTimeUs ?: 0L
+            val end = videoFrames.lastOrNull()?.presentationTimeUs ?: 0L
             return Stats(
-                frameCount = frames.size,
+                frameCount = videoFrames.size + audioFrames.size,
                 byteCount = bytes,
                 durationUs = (end - start).coerceAtLeast(0L),
             )
         }
     }
 
-    private fun evictLocked() {
-        while (frames.size >= 2 && spanLocked() > capacityUs) {
-            val removed = frames.removeFirst()
+    private fun evictVideoLocked() {
+        while (videoFrames.size >= 2 && spanOf(videoFrames) > capacityUs) {
+            val removed = videoFrames.removeFirst()
             bytes -= removed.data.size
         }
-        while (frames.isNotEmpty()) {
-            val head = frames.first()
-            val keepHead = head.isConfig ||
-                (head.kind == EncodedFrame.Kind.VIDEO && head.isKeyframe) ||
-                frames.size == 1
-            if (keepHead) break
-            val removed = frames.removeFirst()
+        while (videoFrames.size > 1) {
+            val head = videoFrames.first()
+            if (head.isKeyframe) break
+            val removed = videoFrames.removeFirst()
             bytes -= removed.data.size
         }
         if (bytes < 0) bytes = 0
     }
 
-    private fun spanLocked(): Long {
-        if (frames.size < 2) return 0L
-        return frames.last().presentationTimeUs - frames.first().presentationTimeUs
+    private fun evictAudioLocked() {
+        while (audioFrames.size >= 2 && spanOf(audioFrames) > capacityUs) {
+            val removed = audioFrames.removeFirst()
+            bytes -= removed.data.size
+        }
+        if (bytes < 0) bytes = 0
     }
+
+    private fun spanOf(queue: ArrayDeque<EncodedFrame>): Long {
+        if (queue.size < 2) return 0L
+        return queue.last().presentationTimeUs - queue.first().presentationTimeUs
+    }
+
+    data class ClipSnapshot(
+        val videoFrames: List<EncodedFrame>,
+        val audioFrames: List<EncodedFrame>,
+        val videoBasePtsUs: Long,
+        val audioBasePtsUs: Long,
+    )
 
     data class Stats(
         val frameCount: Int,
@@ -110,5 +173,7 @@ class MemoryRingBuffer(
     companion object {
         const val DEFAULT_CAPACITY_US = 40_000_000L
         const val DEFAULT_CLIP_US = 30_000_000L
+        private const val CLOCK_MATCH_TOLERANCE_US = 10_000_000L
+        private const val AUDIO_TAIL_TOLERANCE_US = 500_000L
     }
 }

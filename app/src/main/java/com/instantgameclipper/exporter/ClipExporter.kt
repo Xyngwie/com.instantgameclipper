@@ -20,16 +20,12 @@ class ClipExporter(
     private val ringBuffer: MemoryRingBuffer = CaptureRuntime.ringBuffer,
 ) {
     fun exportLast30Seconds(): Result<Uri> = runCatching {
-        val frames = ringBuffer.snapshotTrailing(MemoryRingBuffer.DEFAULT_CLIP_US)
-        val videoSamples = frames.filter {
-            it.kind == EncodedFrame.Kind.VIDEO && !it.isConfig && it.data.isNotEmpty()
-        }
-        val audioSamples = frames.filter {
-            it.kind == EncodedFrame.Kind.AUDIO && !it.isConfig && it.data.isNotEmpty()
-        }
+        val clip = ringBuffer.snapshotTrailingClip(MemoryRingBuffer.DEFAULT_CLIP_US)
+        val videoSamples = clip.videoFrames.filter { !it.isConfig && it.data.isNotEmpty() }
+        val audioSamples = clip.audioFrames.filter { !it.isConfig && it.data.isNotEmpty() }
         require(videoSamples.isNotEmpty()) { "ring buffer has no video" }
 
-        val videoFormat = buildVideoFormat(frames)
+        val videoFormat = buildVideoFormat()
         val audioFormat = CaptureRuntime.audioFormat
 
         val name = "IGC_${System.currentTimeMillis()}.mp4"
@@ -50,19 +46,30 @@ class ClipExporter(
         try {
             resolver.openFileDescriptor(uri, "w")?.use { pfd ->
                 val muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-                val videoTrack = muxer.addTrack(videoFormat)
-                val audioTrack = if (audioFormat != null && audioSamples.isNotEmpty()) {
-                    muxer.addTrack(MediaFormat(audioFormat))
-                } else {
-                    -1
+                var started = false
+                var stopped = false
+                try {
+                    val videoTrack = muxer.addTrack(videoFormat)
+                    val audioTrack = if (audioFormat != null && audioSamples.isNotEmpty()) {
+                        muxer.addTrack(MediaFormat(audioFormat))
+                    } else {
+                        -1
+                    }
+                    muxer.start()
+                    started = true
+
+                    writeTrack(muxer, videoTrack, videoSamples, clip.videoBasePtsUs)
+                    if (audioTrack >= 0) {
+                        writeTrack(muxer, audioTrack, audioSamples, clip.audioBasePtsUs)
+                    }
+                    muxer.stop()
+                    stopped = true
+                } finally {
+                    if (started && !stopped) {
+                        runCatching { muxer.stop() }
+                    }
+                    runCatching { muxer.release() }
                 }
-                muxer.start()
-
-                writeTrack(muxer, videoTrack, videoSamples)
-                if (audioTrack >= 0) writeTrack(muxer, audioTrack, audioSamples)
-
-                muxer.stop()
-                muxer.release()
             } ?: error("openFileDescriptor failed")
 
             values.clear()
@@ -76,40 +83,43 @@ class ClipExporter(
     }
 
     fun share(uri: Uri) {
-        val intent = Intent(Intent.ACTION_SEND).apply {
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
             type = "video/mp4"
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        context.startActivity(Intent.createChooser(intent, "クリップを共有"))
+        val chooser = Intent.createChooser(sendIntent, "クリップを共有").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(chooser)
     }
 
     private fun writeTrack(
         muxer: MediaMuxer,
         track: Int,
         samples: List<EncodedFrame>,
+        basePtsUs: Long,
     ) {
         val info = MediaCodec.BufferInfo()
-        val basePts = samples.first().presentationTimeUs
+        var lastPtsUs = -1L
         samples.forEach { frame ->
+            val rawPts = (frame.presentationTimeUs - basePtsUs).coerceAtLeast(0L)
+            val pts = if (lastPtsUs >= 0L && rawPts <= lastPtsUs) lastPtsUs + 1L else rawPts
+            lastPtsUs = pts
+
             info.offset = 0
             info.size = frame.data.size
-            info.presentationTimeUs = (frame.presentationTimeUs - basePts).coerceAtLeast(0L)
-            info.flags = frame.flags
+            info.presentationTimeUs = pts
+            info.flags = if (frame.isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
             muxer.writeSampleData(track, ByteBuffer.wrap(frame.data), info)
         }
     }
 
-    private fun buildVideoFormat(frames: List<EncodedFrame>): MediaFormat {
+    private fun buildVideoFormat(): MediaFormat {
         val stored = CaptureRuntime.videoFormat
-        if (stored != null) return MediaFormat(stored)
-
-        val config = frames.firstOrNull { it.kind == EncodedFrame.Kind.VIDEO && it.isConfig }
-            ?: error("missing codec config (SPS/PPS)")
-        return MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 1280, 720).apply {
-            setByteBuffer("csd-0", ByteBuffer.wrap(config.data))
-        }
+            ?: error("video encoder format not ready yet")
+        return MediaFormat(stored)
     }
 
     companion object {

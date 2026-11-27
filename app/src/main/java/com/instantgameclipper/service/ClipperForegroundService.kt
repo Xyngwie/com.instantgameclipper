@@ -11,14 +11,17 @@ import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.Parcelable
 import android.util.Log
+import android.widget.Toast
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.instantgameclipper.capture.CaptureRuntime
 import com.instantgameclipper.exporter.ClipExporter
 import com.instantgameclipper.overlay.ClipOverlay
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class ClipperForegroundService : Service() {
 
@@ -26,6 +29,8 @@ class ClipperForegroundService : Service() {
     private var projectionResultCode: Int = Activity.RESULT_CANCELED
     private var projectionResultData: Intent? = null
     private val exportExecutor = Executors.newSingleThreadExecutor()
+    private val exporting = AtomicBoolean(false)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var overlay: ClipOverlay? = null
 
     private val projectionCallback = object : MediaProjection.Callback() {
@@ -51,10 +56,10 @@ class ClipperForegroundService : Service() {
             ACTION_EXPORT -> handleExport()
             ACTION_STOP -> stopSelf()
             else -> {
-                if (!promoteToForeground()) stopSelf()
+                stopSelf()
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
@@ -64,6 +69,7 @@ class ClipperForegroundService : Service() {
         CaptureRuntime.session.stop()
         CaptureRuntime.ringBuffer.clear()
         CaptureRuntime.videoFormat = null
+        CaptureRuntime.audioFormat = null
         releaseProjection()
         ServiceState.setRunning(false)
         super.onDestroy()
@@ -97,13 +103,34 @@ class ClipperForegroundService : Service() {
     }
 
     private fun handleExport() {
+        if (!exporting.compareAndSet(false, true)) {
+            showToast("保存処理を実行中です")
+            return
+        }
+        showToast("直近30秒を保存中...")
         exportExecutor.execute {
-            val exporter = ClipExporter(applicationContext)
-            val result = exporter.exportLast30Seconds()
-            ClipExporter.log(result)
-            result.onSuccess { uri ->
-                runCatching { exporter.share(uri) }
+            try {
+                val exporter = ClipExporter(applicationContext)
+                val result = exporter.exportLast30Seconds()
+                ClipExporter.log(result)
+                result
+                    .onSuccess { uri ->
+                        showToast("クリップを保存しました")
+                        runCatching { exporter.share(uri) }
+                            .onFailure { Log.e(TAG, "share failed", it) }
+                    }
+                    .onFailure { error ->
+                        showToast("保存失敗: ${error.message ?: "不明なエラー"}")
+                    }
+            } finally {
+                exporting.set(false)
             }
+        }
+    }
+
+    private fun showToast(message: String) {
+        mainHandler.post {
+            Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
         }
     }
 

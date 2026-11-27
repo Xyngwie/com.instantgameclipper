@@ -69,24 +69,39 @@ class InternalAudioCapture(
         val bytesPerUs = AudioEncoder.SAMPLE_RATE * AudioEncoder.CHANNEL_COUNT * 2 / 1_000_000.0
         worker = thread(name = "internal-audio", isDaemon = true) {
             val buf = ByteArray(minBuf)
-            var ptsUs = 0L
+            var ptsUs = -1L
             while (running.get()) {
                 val read = audioRecord.read(buf, 0, buf.size)
                 if (read > 0) {
-                    encoder.encode(buf, 0, read, ptsUs, endOfStream = false)
-                    ptsUs += (read / bytesPerUs).toLong()
+                    val chunkDurationUs = (read / bytesPerUs).toLong()
+                    val nowUs = System.nanoTime() / 1_000L
+                    val estimatedStartUs = nowUs - chunkDurationUs
+                    ptsUs = when {
+                        ptsUs < 0L -> estimatedStartUs
+                        estimatedStartUs - ptsUs > 200_000L -> estimatedStartUs
+                        else -> ptsUs
+                    }
+                    runCatching {
+                        encoder.encode(buf, 0, read, ptsUs, endOfStream = false)
+                    }.onFailure { Log.e(TAG, "audio encode failed", it) }
+                    ptsUs += chunkDurationUs
+                } else if (read < 0) {
+                    break
                 }
             }
-            encoder.encode(ByteArray(0), 0, 0, ptsUs, endOfStream = true)
+            val endPtsUs = if (ptsUs >= 0L) ptsUs else System.nanoTime() / 1_000L
+            runCatching {
+                encoder.encode(ByteArray(0), 0, 0, endPtsUs, endOfStream = true)
+            }
         }
         Log.i(TAG, "internal audio capture started")
     }
 
     fun stop() {
         running.set(false)
+        runCatching { record?.stop() }
         runCatching { worker?.join(500) }
         worker = null
-        runCatching { record?.stop() }
         runCatching { record?.release() }
         record = null
         encoder.stop()

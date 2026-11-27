@@ -76,10 +76,16 @@ class ClipOverlay(private val context: Context) {
                         windowManager.updateViewLayout(v, lp)
                         return true
                     }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    MotionEvent.ACTION_UP -> {
                         if (!dragged) {
                             ClipperForegroundService.export(context)
                         } else {
+                            snapToEdge(v, lp)
+                        }
+                        return true
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        if (dragged) {
                             snapToEdge(v, lp)
                         }
                         return true
