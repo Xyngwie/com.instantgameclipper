@@ -1,81 +1,45 @@
 # InstantGameClipper
 
-Android 向けのインスタントリプレイ（直近クリップ）アプリ。
+**録画ボタンを押す前に起きた、あの30秒を残す。**
 
-ゲーム画面と内部音声をバックグラウンドで最大40秒分メモリに保持し、ボタン一つで直近30秒を MP4 として保存する。
+InstantGameClipperは、ゲームのナイスプレイや珍しいバグに気づいた**あと**から、直近約30秒をMP4に保存できるAndroidアプリです。ゲーム画面に浮かぶ **CLIP** ボタンで保存し、そのまま共有できます。
 
-- パッケージ: `com.instantgameclipper`
-- 言語: Kotlin
-- minSdk 29 / targetSdk 34
-- リポジトリ: https://github.com/Xyngwie/com.instantgameclipper
+*Instant replay for Android games. Start buffering before you play, then tap **CLIP** to save and share the last ~30 seconds as an MP4, with internal game audio when supported.*
 
-## 今の状態
+## APKをダウンロード / Download
 
-Phase 1〜5 のソースは入っている。ランチャーアイコンも設定済み。
+**[Android用APKをダウンロード（GitHub Actions）](https://github.com/Xyngwie/com.instantgameclipper/actions/runs/45956045935#artifacts)**
 
-まだ **APK はビルドできない**。Gradle Wrapper と実機ビルド用の PC（または GitHub Codespaces）が必要。
+1. GitHubにログインし、**Artifacts** の **app-debug** をダウンロード。
+2. ZIPを展開し、Android端末で `app-debug.apk` を開いてインストール。
 
-## 何をするアプリか
+Android 10（API 29）以上。これは **v0.1.0のデバッグビルド** で、Google Play配布版ではありません。2026年11月27日のCIビルドは成功。Actionsのダウンロードにはログインが必要で、この成果物は2027年2月25日に期限を迎えます。
 
-1. 画面収録の許可を取る
-2. Foreground Service が裏で動き続ける
-3. 画面は H.264、内部音声は AAC でエンコードする
-4. エンコード済みパケットはディスクに書かず、RAM のリングバッファに最大40秒置く
-5. CLIP ボタン（または設定画面の保存）で直近30秒をキーフレームから切って MP4 にする
-6. 保存先は `Movies/InstantGameClipper/`
-7. 保存後に共有シートを出す
+*Android 10+. Sign in to GitHub, download **app-debug** under **Artifacts**, and unzip it to get `app-debug.apk`. This is a debug build; the CI artifact expires on February 25, 2027.*
 
-再エンコードはしない。MediaMuxer でパケットを容器に入れるだけ。
+## 使い方
 
-## 権限
+1. アプリで「開始」を押し、Androidの画面収録を許可する。
+2. ゲームを始め、残したい場面のあとで **CLIP** をタップ。アプリ内の「直近30秒を保存」からも保存できる。
+3. MP4は `Movies/InstantGameClipper/` に保存。保存後の共有メニューから送れる。
 
-| 権限 | 用途 |
+起動直後はバッファが空なので、数秒待ってから保存してください。内部音声は収録を許可しているアプリに限られます。
+
+## 仕組み
+
+- Kotlin / Jetpack Compose。MediaProjectionで画面を取得し、録画中はフォアグラウンドサービスと通知が動きます。
+- 画面（H.264）と対応する内部音声（AAC）の直近最大40秒分を、メモリのリングバッファに保持。保存するまで録画ファイルを作りません。
+- CLIPを押すとキーフレームに合わせて、直近約30秒を再エンコードせずMediaMuxerでMP4にまとめます。
+
+| Androidの許可 | 使い道 |
 | --- | --- |
-| 画面収録 (MediaProjection) | 画面キャプチャ |
-| 通知 (POST_NOTIFICATIONS) | 常駐通知 |
-| オーバーレイ (SYSTEM_ALERT_WINDOW) | ゲーム上の CLIP ボタン |
-| マイク (RECORD_AUDIO) | 内部音声（AudioPlaybackCapture） |
+| 画面収録 | 画面キャプチャ |
+| 通知 | 録画中の常駐通知 |
+| 他のアプリの上に表示 | ゲーム上にCLIPボタンを表示 |
+| 録音 | AudioPlaybackCaptureによる内部音声の取得 |
 
-Android 14 では、画面収録の同意を取ってから `FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION` のサービスを起動する。逆は不可。
+## 開発者向け
 
-## フェーズ
-
-| Phase | 内容 | 状態 |
-| --- | --- | --- |
-| 1 | 権限と Foreground Service | 完了 |
-| 2 | MediaCodec + 40秒メモリバッファ | 完了 |
-| 3 | 30秒を MP4 に mux | 完了 |
-| 4 | フローティング CLIP ボタン | 完了 |
-| 5 | 内部音声 AAC | 完了 |
-
-## 主なファイル
-app/src/main/java/com/instantgameclipper/
-ui/MainActivity.kt              権限チェックと開始/停止
-service/ClipperForegroundService.kt
-overlay/ClipOverlay.kt          浮かぶ CLIP ボタン
-capture/ScreenCaptureSession.kt VirtualDisplay
-capture/InternalAudioCapture.kt 内部音声
-codec/VideoEncoder.kt           H.264
-codec/AudioEncoder.kt           AAC
-codec/MemoryRingBuffer.kt       RAM 40秒
-exporter/ClipExporter.kt        MediaMuxer → MediaStore
-## まだ無いもの
-
-- `gradlew` / Gradle Wrapper
-- 実機テスト
-- Play ストア用の署名
-- 画面回転や解像度変更への追従
-
-## あとでビルドするとき
-
-PC または Codespaces で Android Studio / Gradle が使えるようになったら:
-
-1. このリポジトリを clone する
-2. Gradle Wrapper を生成する
-3. 実機またはエミュレータで Run
-
-起動直後に保存するとバッファが空なので失敗する。数秒待ってから CLIP する。
-
-## 注意
-
-このアプリは画面とゲーム音を録る。使う側の端末で許可した範囲だけが対象。他人の画面を無断で撮る用途ではない。
+- パッケージ: `com.instantgameclipper` / minSdk 29 / targetSdk 34
+- [ソースからビルドする](BUILD.md) · [CIの実行結果](https://github.com/Xyngwie/com.instantgameclipper/actions)
+- 画面回転・解像度変更への追従や、Playストア向けの配布は未対応。
