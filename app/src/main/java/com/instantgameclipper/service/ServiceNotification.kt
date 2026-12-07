@@ -27,7 +27,10 @@ object ServiceNotification {
         manager.createNotificationChannel(channel)
     }
 
-    fun build(context: Context): Notification {
+    fun build(
+        context: Context,
+        clipDurationSec: Int = ClipperPrefs.DEFAULT_CLIP_DURATION_SEC,
+    ): Notification {
         ensureChannel(context)
 
         val contentIntent = PendingIntent.getActivity(
@@ -46,10 +49,13 @@ object ServiceNotification {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        val bufferSec = clipDurationSec + ClipperPrefs.BUFFER_MARGIN_SEC
+        val statusText = "直近${clipDurationSec}秒を待機中（最大${bufferSec}秒バッファ）"
+
         return NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setContentTitle(context.getString(R.string.notification_title))
-            .setContentText(context.getString(R.string.notification_text_idle))
+            .setContentText(statusText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)

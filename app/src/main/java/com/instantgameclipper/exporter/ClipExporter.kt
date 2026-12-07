@@ -19,8 +19,11 @@ class ClipExporter(
     private val context: Context,
     private val ringBuffer: MemoryRingBuffer = CaptureRuntime.ringBuffer,
 ) {
-    fun exportLast30Seconds(): Result<Uri> = runCatching {
-        val clip = ringBuffer.snapshotTrailingClip(MemoryRingBuffer.DEFAULT_CLIP_US)
+    fun exportLast30Seconds(): Result<Uri> = exportLastSeconds(30)
+
+    fun exportLastSeconds(durationSec: Int): Result<Uri> = runCatching {
+        val durationUs = durationSec.coerceAtLeast(1) * 1_000_000L
+        val clip = ringBuffer.snapshotTrailingClip(durationUs)
         val videoSamples = clip.videoFrames.filter { !it.isConfig && it.data.isNotEmpty() }
         val audioSamples = clip.audioFrames.filter { !it.isConfig && it.data.isNotEmpty() }
         require(videoSamples.isNotEmpty()) { "ring buffer has no video" }

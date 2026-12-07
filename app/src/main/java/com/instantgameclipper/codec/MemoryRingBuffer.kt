@@ -10,12 +10,22 @@ import kotlin.math.abs
  * clock domains can never cause premature eviction.
  */
 class MemoryRingBuffer(
-    private val capacityUs: Long = DEFAULT_CAPACITY_US,
+    capacityUs: Long = DEFAULT_CAPACITY_US,
+    private val maxBytes: Long = DEFAULT_MAX_BYTES,
 ) {
     private val lock = Any()
     private val videoFrames = ArrayDeque<EncodedFrame>()
     private val audioFrames = ArrayDeque<EncodedFrame>()
+    private var capacityUs: Long = capacityUs.coerceAtLeast(MIN_CAPACITY_US)
     private var bytes: Long = 0
+
+    fun setCapacityUs(newCapacityUs: Long) {
+        synchronized(lock) {
+            capacityUs = newCapacityUs.coerceAtLeast(MIN_CAPACITY_US)
+            evictVideoLocked()
+            evictAudioLocked()
+        }
+    }
 
     fun add(frame: EncodedFrame) {
         synchronized(lock) {
@@ -131,7 +141,7 @@ class MemoryRingBuffer(
     }
 
     private fun evictVideoLocked() {
-        while (videoFrames.size >= 2 && spanOf(videoFrames) > capacityUs) {
+        while (videoFrames.size >= 2 && (spanOf(videoFrames) > capacityUs || bytes > maxBytes)) {
             val removed = videoFrames.removeFirst()
             bytes -= removed.data.size
         }
@@ -173,6 +183,8 @@ class MemoryRingBuffer(
     companion object {
         const val DEFAULT_CAPACITY_US = 40_000_000L
         const val DEFAULT_CLIP_US = 30_000_000L
+        private const val MIN_CAPACITY_US = 10_000_000L
+        private const val DEFAULT_MAX_BYTES = 200L * 1024L * 1024L
         private const val CLOCK_MATCH_TOLERANCE_US = 10_000_000L
         private const val AUDIO_TAIL_TOLERANCE_US = 500_000L
     }

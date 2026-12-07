@@ -28,6 +28,7 @@ class ClipperForegroundService : Service() {
     private var mediaProjection: MediaProjection? = null
     private var projectionResultCode: Int = Activity.RESULT_CANCELED
     private var projectionResultData: Intent? = null
+    private var activeClipDurationSec: Int = ClipperPrefs.DEFAULT_CLIP_DURATION_SEC
     private val exportExecutor = Executors.newSingleThreadExecutor()
     private val exporting = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -76,7 +77,17 @@ class ClipperForegroundService : Service() {
     }
 
     private fun handleStart(intent: Intent) {
-        if (!promoteToForeground()) {
+        val requestedDuration = intent.getIntExtra(
+            EXTRA_CLIP_DURATION_SEC,
+            ClipperPrefs.getClipDurationSec(applicationContext),
+        )
+        activeClipDurationSec = if (requestedDuration in ClipperPrefs.CLIP_DURATION_OPTIONS) {
+            requestedDuration
+        } else {
+            ClipperPrefs.DEFAULT_CLIP_DURATION_SEC
+        }
+
+        if (!promoteToForeground(activeClipDurationSec)) {
             stopSelf()
             return
         }
@@ -90,6 +101,10 @@ class ClipperForegroundService : Service() {
             stopSelf()
             return
         }
+
+        val capacityUs = (activeClipDurationSec + ClipperPrefs.BUFFER_MARGIN_SEC) * 1_000_000L
+        CaptureRuntime.ringBuffer.clear()
+        CaptureRuntime.ringBuffer.setCapacityUs(capacityUs)
 
         runCatching { CaptureRuntime.session.start(projection) }
             .onFailure { error ->
@@ -107,17 +122,20 @@ class ClipperForegroundService : Service() {
             showToast("保存処理を実行中です")
             return
         }
-        showToast("直近30秒を保存中...")
+        val durationSec = activeClipDurationSec
+        showToast("直近${durationSec}秒を保存中...")
         exportExecutor.execute {
             try {
                 val exporter = ClipExporter(applicationContext)
-                val result = exporter.exportLast30Seconds()
+                val result = exporter.exportLastSeconds(durationSec)
                 ClipExporter.log(result)
                 result
                     .onSuccess { uri ->
-                        showToast("クリップを保存しました")
-                        runCatching { exporter.share(uri) }
-                            .onFailure { Log.e(TAG, "share failed", it) }
+                        showToast("直近${durationSec}秒を保存しました")
+                        if (ClipperPrefs.getShareAfterSave(applicationContext)) {
+                            runCatching { exporter.share(uri) }
+                                .onFailure { Log.e(TAG, "share failed", it) }
+                        }
                     }
                     .onFailure { error ->
                         showToast("保存失敗: ${error.message ?: "不明なエラー"}")
@@ -134,9 +152,9 @@ class ClipperForegroundService : Service() {
         }
     }
 
-    private fun promoteToForeground(): Boolean {
+    private fun promoteToForeground(clipDurationSec: Int): Boolean {
         return runCatching {
-            val notification: Notification = ServiceNotification.build(this)
+            val notification: Notification = ServiceNotification.build(this, clipDurationSec)
             ServiceCompat.startForeground(
                 this,
                 ServiceNotification.NOTIFICATION_ID,
@@ -178,12 +196,19 @@ class ClipperForegroundService : Service() {
         const val ACTION_EXPORT = "com.instantgameclipper.action.EXPORT"
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
+        const val EXTRA_CLIP_DURATION_SEC = "extra_clip_duration_sec"
 
-        fun start(context: Context, resultCode: Int, resultData: Intent) {
+        fun start(
+            context: Context,
+            resultCode: Int,
+            resultData: Intent,
+            clipDurationSec: Int = ClipperPrefs.getClipDurationSec(context),
+        ) {
             val intent = Intent(context, ClipperForegroundService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_RESULT_CODE, resultCode)
                 putExtra(EXTRA_RESULT_DATA, resultData)
+                putExtra(EXTRA_CLIP_DURATION_SEC, clipDurationSec)
             }
             ContextCompat.startForegroundService(context, intent)
         }
